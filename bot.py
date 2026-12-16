@@ -31,27 +31,81 @@ def send_whatsapp(message_text):
     else:
         print(f"❌ WhatsApp Error ({res.status_code}): {res.text}")
 
-def fetch_binance_candles(symbol, interval="15m", limit=150):
-    params = {"symbol": symbol, "interval": interval, "limit": limit}
-    res = requests.get("https://fapi.binance.com/fapi/v1/klines", params=params, timeout=10)
-    if res.status_code == 451:
-        res = requests.get("https://data-api.binance.vision/api/v3/klines", params=params, timeout=10)
-    if res.status_code != 200:
-        print(f"⚠️ Binance API Error ({res.status_code}) for {symbol}: {res.text}")
-        return None
+def fetch_futures_candles(symbol, interval="15m", limit=150):
+    # 1. Try Binance USD-M Futures first
+    try:
+        res = requests.get(
+            "https://fapi.binance.com/fapi/v1/klines",
+            params={"symbol": symbol, "interval": interval, "limit": limit},
+            timeout=10
+        )
+        if res.status_code == 200:
+            df = pd.DataFrame(res.json(), columns=[
+                "Time", "Open", "High", "Low", "Close", "Volume",
+                "Close_time", "Quote_vol", "Trades", "Taker_buy_base", "Taker_buy_quote", "Ignore"
+            ])
+            df["Time"] = pd.to_datetime(df["Time"], unit="ms")
+            df = df.set_index("Time")
+            for col in ["Open", "High", "Low", "Close", "Volume"]:
+                df[col] = df[col].astype(float)
+            print(f"📡 Data source for {symbol} ({interval}): Binance Futures")
+            return df
+    except Exception:
+        pass
 
-    df = pd.DataFrame(res.json(), columns=[
-        "Time", "Open", "High", "Low", "Close", "Volume",
-        "Close_time", "Quote_vol", "Trades", "Taker_buy_base", "Taker_buy_quote", "Ignore"
-    ])
-    df["Time"] = pd.to_datetime(df["Time"], unit="ms")
-    df = df.set_index("Time")
-    for col in ["Open", "High", "Low", "Close", "Volume"]:
-        df[col] = df[col].astype(float)
-    return df
+    # 2. Fallback to Bitget Futures (unrestricted on GitHub servers)
+    try:
+        bg_interval = interval.replace("h", "H")
+        res = requests.get(
+            "https://api.bitget.com/api/v2/mix/market/candles",
+            params={
+                "symbol": symbol,
+                "productType": "USDT-FUTURES",
+                "granularity": bg_interval,
+                "limit": limit
+            },
+            timeout=10
+        )
+        if res.status_code == 200 and res.json().get("code") == "00000":
+            data = res.json()["data"]
+            df = pd.DataFrame(data, columns=[
+                "Time", "Open", "High", "Low", "Close", "Volume", "Quote_vol"
+            ])
+            df["Time"] = pd.to_datetime(df["Time"].astype(float), unit="ms")
+            df = df.set_index("Time").sort_index()
+            for col in ["Open", "High", "Low", "Close", "Volume"]:
+                df[col] = df[col].astype(float)
+            print(f"📡 Data source for {symbol} ({interval}): Bitget Futures")
+            return df
+    except Exception:
+        pass
+
+    # 3. Fallback to Gate.io Futures
+    try:
+        gate_symbol = symbol.replace("USDT", "_USDT")
+        res = requests.get(
+            "https://api.gateio.ws/api/v4/futures/usdt/candlesticks",
+            params={"contract": gate_symbol, "interval": interval, "limit": limit},
+            timeout=10
+        )
+        if res.status_code == 200:
+            data = res.json()
+            df = pd.DataFrame(data)
+            df["Time"] = pd.to_datetime(df["t"].astype(float), unit="s")
+            df = df.rename(columns={"o": "Open", "h": "High", "l": "Low", "c": "Close", "v": "Volume"})
+            df = df.set_index("Time").sort_index()
+            for col in ["Open", "High", "Low", "Close", "Volume"]:
+                df[col] = df[col].astype(float)
+            print(f"📡 Data source for {symbol} ({interval}): Gate.io Futures")
+            return df
+    except Exception:
+        pass
+
+    print(f"⚠️ All futures feeds failed for {symbol} ({interval})")
+    return None
 
 def get_1h_trend(symbol):
-    df_1h = fetch_binance_candles(symbol, interval="1h", limit=60)
+    df_1h = fetch_futures_candles(symbol, interval="1h", limit=60)
     if df_1h is None or len(df_1h) < 50:
         return "UNKNOWN"
     ema20 = df_1h['Close'].ewm(span=20, adjust=False).mean().iloc[-2]
@@ -59,7 +113,7 @@ def get_1h_trend(symbol):
     return "BULLISH" if ema20 > ema50 else "BEARISH"
 
 def get_indicators(symbol):
-    df = fetch_binance_candles(symbol, INTERVAL)
+    df = fetch_futures_candles(symbol, INTERVAL)
     if df is None or len(df) < 50:
         return None
 
